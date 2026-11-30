@@ -74,6 +74,45 @@ contradictory guidance.
 
 ---
 
+## 2026-11-27 — Wait for an owned instance to exit before terminating it
+
+**Trigger**: Closing a server-owned instance ran `Quit`, then checked at once
+whether the process was alive and force-terminated it if so. `Quit` returns
+when Access accepts it, not when the process exits, and the COM default is
+`acQuitSaveAll`. All ten closes of the #835 harness database on 2026-11-27
+logged `quit: true, terminated: true`: instances that were quitting normally
+were killed partway through, where an interrupted save can break the VBA
+project. Plain test databases had usually exited by the time of the check.
+
+**Options explored**:
+- *Drop termination.* Rejected: a cancelled or hung quit would leave a window
+  holding the files a rebuild must replace.
+- *Poll `process_is_alive` until a grace period ends.* Rejected: every poll
+  runs `tasklist`, and the exit time is only known to the poll interval.
+- *One budget for `Quit` plus the exit.* Rejected: a slow `Quit` leaves little
+  time for the exit, which is the slow part for the harness.
+- **Chosen**: open the process with `SYNCHRONIZE` before `Quit`, check its
+  creation time against the record while the handle pins the PID, and after a
+  successful `Quit` wait on the handle with `WaitForSingleObject`.
+
+**Decision**: The exit wait reuses `ACCESS_VCS_CLOSE_TIMEOUT_SEC` as its
+ceiling rather than adding a setting; the happy path returns as soon as the
+process exits, so only a cancelled quit pays the full wait. A failed or
+timed-out `Quit` skips the wait and goes straight to termination. When the
+handle cannot be opened or the creation time differs, the old immediate
+liveness check applies. `owned_instance_closed` logs `exit_ms` and
+`owned_instance_terminated` logs `waited_ms`.
+
+**What this rules out**: Treating a returned `Quit` as an exited process
+anywhere else the server closes Access. Revisit the ceiling if `exit_ms` in
+the diagnostic log approaches it for databases that exit cleanly.
+
+**Relevant files**: `access_com/connection.py`, `access_com/process_qos.py`,
+`tests/test_owned_instances.py`, `tests/test_process_qos.py`,
+`docs/access-instances.md`.
+
+---
+
 ## 2026-11-27 — Budget AGENTS.md at 6,000 characters and move depth into docs/
 
 **Trigger**: `AGENTS.md` loads on every turn in any workspace that includes this
@@ -822,6 +861,11 @@ creation time against the record before touching an instance, runs the
 graceful `Quit` in a worker thread under `ACCESS_VCS_CLOSE_TIMEOUT_SEC`
 (a blocking COM call here would hang the Access gate), then force-terminates
 a survivor. A record is dropped only once the process is confirmed gone.
+
+> **⚠ Partially superseded** (2026-11-27): a survivor of a successful `Quit`
+> is now given up to `ACCESS_VCS_CLOSE_TIMEOUT_SEC` to exit before it is
+> terminated; checking at once killed instances that were still saving. See
+> "Wait for an owned instance to exit before terminating it" above.
 `load_addin` records the loaded add-in so rebuild pre-flight can close
 library holders, and that pre-flight moved inside the gate.
 

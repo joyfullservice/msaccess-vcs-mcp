@@ -26,6 +26,8 @@ from typing import Any
 PROCESS_SET_INFORMATION = 0x0200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0x00000000
 PROCESS_POWER_THROTTLING = 4
 PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
 PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
@@ -66,6 +68,8 @@ def _kernel32():
     kernel32.SetPriorityClass.restype = ctypes.c_bool
     kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     kernel32.TerminateProcess.restype = ctypes.c_bool
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_bool
     _kernel32_mod = kernel32
@@ -239,6 +243,41 @@ def process_is_alive(pid: int) -> bool | None:
     if pids is None:
         return None
     return int(pid) in pids
+
+
+def open_exit_handle(pid: int) -> int | None:
+    """Open ``pid`` so its exit can be waited on. None when it cannot be opened.
+
+    While the handle is open Windows cannot reuse the PID, so an identity
+    check made after opening holds for as long as the handle does.
+    """
+    if sys.platform != "win32" or not pid or pid <= 0:
+        return None
+    try:
+        handle = _kernel32().OpenProcess(SYNCHRONIZE, False, int(pid))
+    except Exception:
+        return None
+    return handle or None
+
+
+def wait_for_exit(handle: int, timeout_sec: float) -> bool:
+    """True when the process behind ``handle`` exits within ``timeout_sec``."""
+    try:
+        result = _kernel32().WaitForSingleObject(
+            handle, max(0, int(timeout_sec * 1000))
+        )
+    except Exception:
+        return False
+    return result == WAIT_OBJECT_0
+
+
+def close_process_handle(handle: int | None) -> None:
+    if not handle:
+        return
+    try:
+        _kernel32().CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def terminate_pid(pid: int) -> bool:

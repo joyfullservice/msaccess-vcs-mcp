@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from msaccess_vcs_mcp.access_com import process_qos
 
@@ -126,6 +129,36 @@ def test_process_is_alive_reports_unknown(monkeypatch):
     with patch.object(process_qos, "list_access_pids_or_none", return_value={1111}):
         assert process_qos.process_is_alive(1111) is True
         assert process_qos.process_is_alive(2222) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 process handles")
+def test_wait_for_exit_reports_a_real_process_exit():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+    handle = process_qos.open_exit_handle(child.pid)
+    try:
+        assert handle is not None
+        assert process_qos.wait_for_exit(handle, 10) is True
+    finally:
+        process_qos.close_process_handle(handle)
+        child.wait()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 process handles")
+def test_wait_for_exit_times_out_on_a_running_process():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    handle = process_qos.open_exit_handle(child.pid)
+    try:
+        assert handle is not None
+        assert process_qos.wait_for_exit(handle, 0.1) is False
+    finally:
+        process_qos.close_process_handle(handle)
+        child.kill()
+        child.wait()
+
+
+def test_open_exit_handle_skips_invalid_pid():
+    assert process_qos.open_exit_handle(0) is None
+    assert process_qos.open_exit_handle(-1) is None
 
 
 def test_prefer_full_power_new_access_skips_known():

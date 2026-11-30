@@ -3,6 +3,7 @@
 import pytest
 
 import msaccess_vcs_mcp.screenshot_store as store
+import msaccess_vcs_mcp.usage_logging as usage_logging
 import msaccess_vcs_mcp.user_settings as user_settings
 
 
@@ -38,6 +39,20 @@ def screenshot_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("ACCESS_VCS_SCREENSHOT_RETENTION", raising=False)
     monkeypatch.setattr(store, "_prune_started", False)
     return folder
+
+
+@pytest.fixture(autouse=True)
+def diagnostic_log_dir(tmp_path, monkeypatch):
+    """Keep diagnostic events out of the real ``~/.msaccess-vcs-mcp/logs``.
+
+    Registering and closing fake Access instances logs them, and those
+    entries are indistinguishable from real ones when reading the log.
+    """
+    folder = tmp_path / "diagnostic-logs"
+    monkeypatch.setenv("ACCESS_VCS_DIAGNOSTIC_LOG_DIR", str(folder))
+    usage_logging.reset_logging()
+    yield folder
+    usage_logging.reset_logging()
 
 
 @pytest.fixture(autouse=True)

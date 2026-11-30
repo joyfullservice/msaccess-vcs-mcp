@@ -15,6 +15,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 from typing import Any
 
 try:
@@ -221,7 +222,7 @@ DEFAULT_CLOSE_TIMEOUT_SEC = 10.0
 
 
 def get_close_timeout() -> float:
-    """Seconds to wait for a graceful Quit before force-terminating."""
+    """Seconds to wait for a graceful Quit, and again for the process to exit."""
     try:
         value = float(
             os.environ.get(
@@ -321,14 +322,35 @@ def _quit_with_timeout(app, timeout_sec: float) -> bool:
     return bool(done.get("ok"))
 
 
+def _open_verified_exit_handle(record) -> int | None:
+    """Open ``record``'s process for an exit wait, only while it is still that process."""
+    from .instance_registry import process_create_time
+    from .process_qos import close_process_handle, open_exit_handle
+
+    handle = open_exit_handle(record.pid)
+    if handle is None:
+        return None
+    if process_create_time(record.pid) != record.create_time:
+        close_process_handle(handle)
+        return None
+    return handle
+
+
 def _close_owned_record(record) -> dict[str, Any] | None:
     """Close one verified server-created instance. Returns a result or None.
 
-    Graceful Quit first; a hung instance is force-terminated, which is only
-    reachable for a PID whose identity was confirmed against the registry.
+    Graceful Quit first, then a wait for the process to exit; an instance
+    that hangs in Quit or outlives the wait is force-terminated, which is
+    only reachable for a PID whose identity was confirmed against the
+    registry.
     """
     from .instance_registry import unregister_owned
-    from .process_qos import process_is_alive, terminate_pid
+    from .process_qos import (
+        close_process_handle,
+        process_is_alive,
+        terminate_pid,
+        wait_for_exit,
+    )
 
     app = _resolve_instance_for_record(record)
     if app is None:
@@ -345,20 +367,33 @@ def _close_owned_record(record) -> dict[str, Any] | None:
             )
         return None
 
-    quit_ok = _quit_with_timeout(app, get_close_timeout())
-    app = None
-    terminated = False
+    exit_handle = _open_verified_exit_handle(record)
+    exited = False
+    waited_ms = None
+    try:
+        quit_ok = _quit_with_timeout(app, get_close_timeout())
+        app = None
+        # Quit returns once Access accepts it; the process may still be
+        # saving objects and writing the VBA project.
+        if quit_ok and exit_handle is not None:
+            started = time.monotonic()
+            exited = wait_for_exit(exit_handle, get_close_timeout())
+            waited_ms = round((time.monotonic() - started) * 1000)
+    finally:
+        close_process_handle(exit_handle)
 
-    if process_is_alive(record.pid) is not False:
+    terminated = False
+    if not exited and process_is_alive(record.pid) is not False:
         terminated = terminate_pid(record.pid)
         _log_instance_event(
             "owned_instance_terminated",
             pid=record.pid,
             database=record.database_path,
             succeeded=terminated,
+            waited_ms=waited_ms,
         )
 
-    if process_is_alive(record.pid) is not False and not terminated:
+    if not exited and not terminated and process_is_alive(record.pid) is not False:
         return None
 
     unregister_owned(record.pid, record.create_time)
@@ -368,6 +403,7 @@ def _close_owned_record(record) -> dict[str, Any] | None:
         database=record.database_path,
         quit=quit_ok,
         terminated=terminated,
+        exit_ms=waited_ms if exited else None,
     )
     return {
         "pid": record.pid,

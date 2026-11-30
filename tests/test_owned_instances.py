@@ -31,6 +31,47 @@ def _isolate_registry(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def instance_events(monkeypatch):
+    """Record close events instead of writing them to the real diagnostic log."""
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        conn_mod,
+        "_log_instance_event",
+        lambda event, **fields: events.append((event, fields)),
+    )
+    return events
+
+
+@pytest.fixture(autouse=True)
+def _no_exit_handle(monkeypatch):
+    """Keep the close path from opening a real process that happens to be 4242."""
+    monkeypatch.setattr(
+        "msaccess_vcs_mcp.access_com.process_qos.open_exit_handle", lambda _pid: None
+    )
+
+
+def _exit_wait(monkeypatch, *, exits):
+    """Give the close path a process handle whose wait reports ``exits``."""
+    calls = {"waits": [], "closed": []}
+
+    def _wait(handle, timeout):
+        calls["waits"].append((handle, timeout))
+        return exits
+
+    monkeypatch.setattr(
+        "msaccess_vcs_mcp.access_com.process_qos.open_exit_handle", lambda _pid: 77
+    )
+    monkeypatch.setattr(
+        "msaccess_vcs_mcp.access_com.process_qos.wait_for_exit", _wait
+    )
+    monkeypatch.setattr(
+        "msaccess_vcs_mcp.access_com.process_qos.close_process_handle",
+        lambda handle: calls["closed"].append(handle),
+    )
+    return calls
+
+
 def _process_table(monkeypatch, *, alive, terminated=None):
     """Script process liveness for the closure path.
 
@@ -266,6 +307,97 @@ def test_hung_instance_is_terminated_after_quit_times_out(monkeypatch):
     assert terminated == [4242]
     assert closed[0]["terminated"] is True
     assert registry.is_owned(4242, 111) is False
+
+
+def test_instance_still_exiting_after_quit_is_not_terminated(monkeypatch, instance_events):
+    """Quit returns before Access has finished saving and exiting.
+
+    Checking liveness at that moment and terminating killed instances that
+    were quitting normally, partway through writing the VBA project.
+    """
+    registry.register_owned(4242, DB, create_time=111)
+    _owned_app(monkeypatch)
+    monkeypatch.setattr(conn_mod, "_quit_with_timeout", lambda _app, _t: True)
+    calls = _exit_wait(monkeypatch, exits=True)
+    terminated: list[int] = []
+    _process_table(
+        monkeypatch, alive=lambda _pid: True, terminated=terminated.append
+    )
+
+    closed = close_owned_instances_holding([DB])
+
+    assert terminated == []
+    assert closed[0]["quit"] is True
+    assert closed[0]["terminated"] is False
+    assert calls["waits"] == [(77, conn_mod.get_close_timeout())]
+    assert calls["closed"] == [77]
+    assert registry.is_owned(4242, 111) is False
+    event, fields = instance_events[-1]
+    assert event == "owned_instance_closed"
+    assert isinstance(fields["exit_ms"], int)
+
+
+def test_instance_that_outlives_the_exit_wait_is_terminated(monkeypatch, instance_events):
+    registry.register_owned(4242, DB, create_time=111)
+    _owned_app(monkeypatch)
+    monkeypatch.setattr(conn_mod, "_quit_with_timeout", lambda _app, _t: True)
+    calls = _exit_wait(monkeypatch, exits=False)
+    states = iter([True, False])
+    terminated: list[int] = []
+
+    def _terminate(pid):
+        terminated.append(pid)
+        return True
+
+    _process_table(
+        monkeypatch, alive=lambda _pid: next(states, False), terminated=_terminate
+    )
+
+    closed = close_owned_instances_holding([DB])
+
+    assert terminated == [4242]
+    assert closed[0]["terminated"] is True
+    assert calls["closed"] == [77]
+    events = dict(instance_events)
+    assert isinstance(events["owned_instance_terminated"]["waited_ms"], int)
+    assert events["owned_instance_closed"]["exit_ms"] is None
+
+
+def test_failed_quit_skips_the_exit_wait(monkeypatch):
+    registry.register_owned(4242, DB, create_time=111)
+    _owned_app(monkeypatch)
+    monkeypatch.setattr(conn_mod, "_quit_with_timeout", lambda _app, _t: False)
+    calls = _exit_wait(monkeypatch, exits=True)
+    states = iter([True, False])
+    terminated: list[int] = []
+
+    def _terminate(pid):
+        terminated.append(pid)
+        return True
+
+    _process_table(
+        monkeypatch, alive=lambda _pid: next(states, False), terminated=_terminate
+    )
+
+    closed = close_owned_instances_holding([DB])
+
+    assert calls["waits"] == []
+    assert calls["closed"] == [77]
+    assert terminated == [4242]
+    assert closed[0]["terminated"] is True
+
+
+def test_exit_wait_needs_the_recorded_process(monkeypatch):
+    """A handle on a reused PID would wait on somebody else's process."""
+    record = MagicMock(pid=4242, create_time=111, database_path=DB)
+    calls = _exit_wait(monkeypatch, exits=True)
+
+    assert conn_mod._open_verified_exit_handle(record) == 77
+    assert calls["closed"] == []
+
+    monkeypatch.setattr(registry, "process_create_time", lambda _p: 999)
+    assert conn_mod._open_verified_exit_handle(record) is None
+    assert calls["closed"] == [77]
 
 
 def test_surviving_instance_keeps_its_registry_record(monkeypatch):
